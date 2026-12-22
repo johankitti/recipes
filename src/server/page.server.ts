@@ -1,5 +1,7 @@
 import type { HTMLElement } from "node-html-parser";
 import { parse } from "node-html-parser";
+import type { Response } from "undici";
+import { fetchPublic, PrivateAddressError } from "./public-fetch.server";
 
 export class ImportError extends Error {
   /** True when the site answered but refused us (bot protection, paywall…). */
@@ -11,13 +13,12 @@ export class ImportError extends Error {
   }
 }
 
-const MAX_HTML_CHARS = 3_000_000;
+const MAX_HTML_BYTES = 3_000_000;
 const MAX_TEXT_CHARS = 60_000;
+const MAX_LD_CHARS = 60_000;
+const MAX_IMAGE_URL_CHARS = 1000;
 const MAX_IMAGE_CANDIDATES = 12;
 
-// Cheap SSRF guard: refuse obvious local / private-network hosts.
-const BLOCKED_HOST =
-  /^(?:localhost|0\.|127\.|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|\[?::1\]?$|\[?f[cd][0-9a-f]{2}:)/iu;
 const SKIPPED_IMAGE = /\.(?:svg|gif)(?:\?|$)/iu;
 const HORIZONTAL_SPACE = /[ \t]+/gu;
 const EXTRA_NEWLINES = /\n{3,}/gu;
@@ -52,14 +53,41 @@ export interface PageData {
   text: string;
 }
 
-export async function fetchPage(url: URL): Promise<PageData> {
-  if (BLOCKED_HOST.test(url.hostname)) {
-    throw new ImportError("That address isn't allowed.");
-  }
+/** Drop JSON-LD fields that are large and useless for extraction. */
+const stripLdNoise = (ld: Record<string, unknown>): Record<string, unknown> => {
+  const {
+    review: _review,
+    aggregateRating: _rating,
+    video: _video,
+    author: _author,
+    publisher: _publisher,
+    ...rest
+  } = ld;
+  return rest;
+};
 
+/** Stops downloading at the limit, so a huge page can't fill up memory. */
+const readHtml = async (res: Response): Promise<string> => {
+  if (!res.body) {
+    return "";
+  }
+  const decoder = new TextDecoder();
+  let html = "";
+  let bytes = 0;
+  for await (const chunk of res.body) {
+    bytes += chunk.byteLength;
+    html += decoder.decode(chunk, { stream: true });
+    if (bytes >= MAX_HTML_BYTES) {
+      break;
+    }
+  }
+  return html + decoder.decode();
+};
+
+export async function fetchPage(url: URL): Promise<PageData> {
   let res: Response;
   try {
-    res = await fetch(url, {
+    res = await fetchPublic(url, {
       redirect: "follow",
       signal: AbortSignal.timeout(15_000),
       headers: {
@@ -70,6 +98,9 @@ export async function fetchPage(url: URL): Promise<PageData> {
       },
     });
   } catch (error) {
+    if (error instanceof PrivateAddressError) {
+      throw new ImportError("That address isn't allowed.", { cause: error });
+    }
     throw new ImportError(
       "Couldn't reach that page. Check the link, or paste the recipe text instead.",
       { cause: error }
@@ -86,13 +117,17 @@ export async function fetchPage(url: URL): Promise<PageData> {
     throw new ImportError("That link doesn't point to a web page.");
   }
 
-  const html = (await res.text()).slice(0, MAX_HTML_CHARS);
+  const html = await readHtml(res);
   const finalUrl = new URL(res.url || url.href);
   const root = parse(html);
 
-  const jsonLdRecipe = findJsonLdRecipe(root);
+  const fullRecipe = findJsonLdRecipe(root);
   // Collect images before stripping noise, since we remove lots of markup.
-  const imageCandidates = collectImages(root, jsonLdRecipe, finalUrl);
+  const imageCandidates = collectImages(root, fullRecipe, finalUrl);
+  const recipe = fullRecipe && stripLdNoise(fullRecipe);
+  // Oversized JSON-LD is dropped, and the page text is used instead.
+  const jsonLdRecipe =
+    JSON.stringify(recipe).length <= MAX_LD_CHARS ? recipe : null;
   const text = extractText(root);
 
   return { finalUrl, jsonLdRecipe, imageCandidates, text };
@@ -159,7 +194,10 @@ function collectImages(
         return;
       }
       try {
-        out.add(new URL(src, base).href);
+        const { href } = new URL(src, base);
+        if (href.length <= MAX_IMAGE_URL_CHARS) {
+          out.add(href);
+        }
       } catch {
         // ignore unparsable URLs
       }

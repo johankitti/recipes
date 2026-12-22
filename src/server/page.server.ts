@@ -1,5 +1,7 @@
-import type { HTMLElement } from "node-html-parser";
+import type { HTMLElement, Node } from "node-html-parser";
 import { parse } from "node-html-parser";
+import type { Response } from "undici";
+import { fetchPublic, PrivateAddressError } from "./public-fetch.server";
 
 export class ImportError extends Error {
   /** True when the site answered but refused us (bot protection, paywall…). */
@@ -11,16 +13,31 @@ export class ImportError extends Error {
   }
 }
 
-const MAX_HTML_CHARS = 3_000_000;
+const MAX_HTML_BYTES = 3_000_000;
+// Real recipe pages have a few thousand tags.
+const MAX_TAGS = 20_000;
 const MAX_TEXT_CHARS = 60_000;
+const MAX_LD_CHARS = 60_000;
+const MAX_IMAGE_URL_CHARS = 1000;
 const MAX_IMAGE_CANDIDATES = 12;
 
-// Cheap SSRF guard: refuse obvious local / private-network hosts.
-const BLOCKED_HOST =
-  /^(?:localhost|0\.|127\.|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|\[?::1\]?$|\[?f[cd][0-9a-f]{2}:)/iu;
 const SKIPPED_IMAGE = /\.(?:svg|gif)(?:\?|$)/iu;
 const HORIZONTAL_SPACE = /[ \t]+/gu;
 const EXTRA_NEWLINES = /\n{3,}/gu;
+const OPENING_TAG = /<[a-z]/giu;
+
+const RECIPE_FIELDS = [
+  "name",
+  "description",
+  "recipeYield",
+  "yield",
+  "prepTime",
+  "cookTime",
+  "totalTime",
+  "recipeIngredient",
+  "ingredients",
+  "recipeInstructions",
+];
 
 const NOISE_SELECTORS = [
   "script",
@@ -52,14 +69,51 @@ export interface PageData {
   text: string;
 }
 
-export async function fetchPage(url: URL): Promise<PageData> {
-  if (BLOCKED_HOST.test(url.hostname)) {
-    throw new ImportError("That address isn't allowed.");
-  }
+/** Keep only the JSON-LD fields extraction needs; comments etc. can be huge. */
+const pickRecipeFields = (
+  ld: Record<string, unknown>
+): Record<string, unknown> =>
+  Object.fromEntries(
+    RECIPE_FIELDS.filter((field) => field in ld).map((field) => [
+      field,
+      ld[field],
+    ])
+  );
 
+/** Cuts the page at the tag limit, since parsing time grows quadratically. */
+const limitTags = (html: string): string => {
+  let count = 0;
+  for (const match of html.matchAll(OPENING_TAG)) {
+    count += 1;
+    if (count > MAX_TAGS) {
+      return html.slice(0, match.index);
+    }
+  }
+  return html;
+};
+
+/** Stops downloading at the limit, so a huge page can't fill up memory. */
+const readHtml = async (res: Response): Promise<string> => {
+  if (!res.body) {
+    return "";
+  }
+  const decoder = new TextDecoder();
+  let html = "";
+  let bytes = 0;
+  for await (const chunk of res.body) {
+    bytes += chunk.byteLength;
+    html += decoder.decode(chunk, { stream: true });
+    if (bytes >= MAX_HTML_BYTES) {
+      break;
+    }
+  }
+  return html + decoder.decode();
+};
+
+export async function fetchPage(url: URL): Promise<PageData> {
   let res: Response;
   try {
-    res = await fetch(url, {
+    res = await fetchPublic(url, {
       redirect: "follow",
       signal: AbortSignal.timeout(15_000),
       headers: {
@@ -70,6 +124,9 @@ export async function fetchPage(url: URL): Promise<PageData> {
       },
     });
   } catch (error) {
+    if (error instanceof PrivateAddressError) {
+      throw new ImportError("That address isn't allowed.", { cause: error });
+    }
     throw new ImportError(
       "Couldn't reach that page. Check the link, or paste the recipe text instead.",
       { cause: error }
@@ -86,13 +143,17 @@ export async function fetchPage(url: URL): Promise<PageData> {
     throw new ImportError("That link doesn't point to a web page.");
   }
 
-  const html = (await res.text()).slice(0, MAX_HTML_CHARS);
+  const html = await readHtml(res);
   const finalUrl = new URL(res.url || url.href);
-  const root = parse(html);
+  const root = parse(limitTags(html));
 
-  const jsonLdRecipe = findJsonLdRecipe(root);
+  const fullRecipe = findJsonLdRecipe(root);
   // Collect images before stripping noise, since we remove lots of markup.
-  const imageCandidates = collectImages(root, jsonLdRecipe, finalUrl);
+  const imageCandidates = collectImages(root, fullRecipe, finalUrl);
+  const recipe = fullRecipe && pickRecipeFields(fullRecipe);
+  // Oversized JSON-LD is dropped, and the page text is used instead.
+  const jsonLdRecipe =
+    JSON.stringify(recipe).length <= MAX_LD_CHARS ? recipe : null;
   const text = extractText(root);
 
   return { finalUrl, jsonLdRecipe, imageCandidates, text };
@@ -159,7 +220,10 @@ function collectImages(
         return;
       }
       try {
-        out.add(new URL(src, base).href);
+        const { href } = new URL(src, base);
+        if (href.length <= MAX_IMAGE_URL_CHARS) {
+          out.add(href);
+        }
       } catch {
         // ignore unparsable URLs
       }
@@ -195,8 +259,12 @@ function collectImages(
 }
 
 function extractText(root: HTMLElement): string {
-  for (const el of root.querySelectorAll(NOISE_SELECTORS)) {
-    el.remove();
+  // One pass per parent: calling remove() on each element is quadratic.
+  const noise = new Set<Node>(root.querySelectorAll(NOISE_SELECTORS));
+  for (const parent of new Set([...noise].map((el) => el.parentNode))) {
+    if (parent) {
+      parent.childNodes = parent.childNodes.filter((node) => !noise.has(node));
+    }
   }
   const scope =
     root.querySelector("article") ??

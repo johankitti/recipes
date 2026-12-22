@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+/** Longest recipe text that can be pasted in. */
+export const MAX_PASTED_CHARS = 100_000;
+
 /**
  * Canonical units. Claude maps every synonym ("Tbsp", "tablespoons", "T")
  * onto one of these so the client can scale and convert deterministically.

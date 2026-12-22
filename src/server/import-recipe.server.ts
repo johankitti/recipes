@@ -3,7 +3,11 @@ import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import type { ExtractedRecipe, ImportedRecipe } from "#/lib/recipe";
 import { extractedRecipeSchema } from "#/lib/recipe";
 import { fetchPage, ImportError } from "./page.server";
-import { takeImportSlot } from "./rate-limit.server";
+import {
+  LimitError,
+  takeDailySlot,
+  takeVisitorSlot,
+} from "./rate-limit.server";
 
 export type ImportResult =
   | { ok: true; recipe: ImportedRecipe }
@@ -49,7 +53,7 @@ export async function importRecipeFromSource(
   source: ImportSource
 ): Promise<ImportResult> {
   try {
-    takeImportSlot();
+    takeVisitorSlot();
     const recipe =
       "url" in source
         ? await importFromUrl(new URL(source.url))
@@ -123,6 +127,7 @@ async function extract(
   if (content.length > MAX_PROMPT_CHARS) {
     throw new ImportError("That recipe was too long to process.");
   }
+  takeDailySlot();
   const messages: Anthropic.Beta.BetaMessageParam[] = [
     { role: "user", content },
   ];
@@ -190,7 +195,7 @@ async function importViaWebFetch(
       ]
     );
   } catch (error) {
-    if (error instanceof ImportError) {
+    if (error instanceof ImportError && !(error instanceof LimitError)) {
       throw new ImportError(original.message, { cause: error });
     }
     throw error;

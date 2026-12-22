@@ -66,8 +66,11 @@ const publicLookup: LookupFunction = (hostname, options, callback) => {
         callback(error, "");
         return;
       }
-      const [first] = addresses;
-      if (!(first && addresses.every((a) => isPublicAddress(a.address)))) {
+      // Only connect to the public ones. With DNS64, a public IPv4 site also
+      // gets an address in a blocked IPv6 range.
+      const allowed = addresses.filter((a) => isPublicAddress(a.address));
+      const [first] = allowed;
+      if (!first) {
         callback(
           new PrivateAddressError(`${hostname} is not a public host`),
           ""
@@ -75,7 +78,7 @@ const publicLookup: LookupFunction = (hostname, options, callback) => {
         return;
       }
       if (options.all) {
-        callback(null, addresses);
+        callback(null, allowed);
         return;
       }
       callback(null, first.address, first.family);

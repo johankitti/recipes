@@ -1,4 +1,4 @@
-import type { HTMLElement } from "node-html-parser";
+import type { HTMLElement, Node } from "node-html-parser";
 import { parse } from "node-html-parser";
 import type { Response } from "undici";
 import { fetchPublic, PrivateAddressError } from "./public-fetch.server";
@@ -14,6 +14,8 @@ export class ImportError extends Error {
 }
 
 const MAX_HTML_BYTES = 3_000_000;
+// Real recipe pages have a few thousand tags.
+const MAX_TAGS = 20_000;
 const MAX_TEXT_CHARS = 60_000;
 const MAX_LD_CHARS = 60_000;
 const MAX_IMAGE_URL_CHARS = 1000;
@@ -22,6 +24,20 @@ const MAX_IMAGE_CANDIDATES = 12;
 const SKIPPED_IMAGE = /\.(?:svg|gif)(?:\?|$)/iu;
 const HORIZONTAL_SPACE = /[ \t]+/gu;
 const EXTRA_NEWLINES = /\n{3,}/gu;
+const OPENING_TAG = /<[a-z]/giu;
+
+const RECIPE_FIELDS = [
+  "name",
+  "description",
+  "recipeYield",
+  "yield",
+  "prepTime",
+  "cookTime",
+  "totalTime",
+  "recipeIngredient",
+  "ingredients",
+  "recipeInstructions",
+];
 
 const NOISE_SELECTORS = [
   "script",
@@ -53,17 +69,27 @@ export interface PageData {
   text: string;
 }
 
-/** Drop JSON-LD fields that are large and useless for extraction. */
-const stripLdNoise = (ld: Record<string, unknown>): Record<string, unknown> => {
-  const {
-    review: _review,
-    aggregateRating: _rating,
-    video: _video,
-    author: _author,
-    publisher: _publisher,
-    ...rest
-  } = ld;
-  return rest;
+/** Keep only the JSON-LD fields extraction needs; comments etc. can be huge. */
+const pickRecipeFields = (
+  ld: Record<string, unknown>
+): Record<string, unknown> =>
+  Object.fromEntries(
+    RECIPE_FIELDS.filter((field) => field in ld).map((field) => [
+      field,
+      ld[field],
+    ])
+  );
+
+/** Cuts the page at the tag limit, since parsing time grows quadratically. */
+const limitTags = (html: string): string => {
+  let count = 0;
+  for (const match of html.matchAll(OPENING_TAG)) {
+    count += 1;
+    if (count > MAX_TAGS) {
+      return html.slice(0, match.index);
+    }
+  }
+  return html;
 };
 
 /** Stops downloading at the limit, so a huge page can't fill up memory. */
@@ -119,12 +145,12 @@ export async function fetchPage(url: URL): Promise<PageData> {
 
   const html = await readHtml(res);
   const finalUrl = new URL(res.url || url.href);
-  const root = parse(html);
+  const root = parse(limitTags(html));
 
   const fullRecipe = findJsonLdRecipe(root);
   // Collect images before stripping noise, since we remove lots of markup.
   const imageCandidates = collectImages(root, fullRecipe, finalUrl);
-  const recipe = fullRecipe && stripLdNoise(fullRecipe);
+  const recipe = fullRecipe && pickRecipeFields(fullRecipe);
   // Oversized JSON-LD is dropped, and the page text is used instead.
   const jsonLdRecipe =
     JSON.stringify(recipe).length <= MAX_LD_CHARS ? recipe : null;
@@ -233,8 +259,12 @@ function collectImages(
 }
 
 function extractText(root: HTMLElement): string {
-  for (const el of root.querySelectorAll(NOISE_SELECTORS)) {
-    el.remove();
+  // One pass per parent: calling remove() on each element is quadratic.
+  const noise = new Set<Node>(root.querySelectorAll(NOISE_SELECTORS));
+  for (const parent of new Set([...noise].map((el) => el.parentNode))) {
+    if (parent) {
+      parent.childNodes = parent.childNodes.filter((node) => !noise.has(node));
+    }
   }
   const scope =
     root.querySelector("article") ??

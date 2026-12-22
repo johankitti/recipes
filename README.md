@@ -6,7 +6,7 @@ Paste a recipe link and get only the recipe: ingredients, steps and one or two p
 - **Blocked sites**: if a site refuses the server's request, Claude reads it with Anthropic's `web_fetch` tool instead. As a last resort, use **Paste text instead**.
 - **Scaling & units**: done client-side and instantly from the structured data. "Svenska mått" converts cups/oz/°F/inches to dl, msk, tsk, krm, g and °C. Butter, cheese and chocolate always go to grams; flour and sugar can be shown in dl or grams.
 - **Storage**: `localStorage` in the browser (key `recipes:v1`). No database, so recipes stay on one device.
-- **Limits**: 10 imports per visitor per hour and `DAILY_IMPORT_LIMIT` (default 100) for everyone per 24 hours. Counts live in memory, so they reset on restart and aren't shared between instances. Behind a reverse proxy, set `TRUST_PROXY=true` so visitors are counted separately.
+- **Limits**: 10 import attempts per visitor per clock hour, and `DAILY_IMPORT_LIMIT` (default 100) AI imports for everyone per 24 hours. Counts live in memory, so they reset on restart and aren't shared between instances. Behind reverse proxies, set `TRUSTED_PROXY_COUNT` to how many there are. If the host provides no visitor IP, only the daily limit applies.
 
 ## Setup
 
